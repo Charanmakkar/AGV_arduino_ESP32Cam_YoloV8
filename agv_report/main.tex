@@ -1,0 +1,871 @@
+\input{preamble}
+\title{\vspace{-1cm}\textbf{Vision-Guided Autonomous Ground Vehicle\\ with Real-Time Cyber-Physical Monitoring}\\[6pt]
+\large A Robotic-Intelligence Study: Perception, Decision, Control, Learning and Digital Twin\\[4pt]
+\normalsize Minor Project -- Final Report}
+\author{%
+\begin{tabular}{ccc}
+\textbf{SRIDHARAN} & \textbf{PRAVEEN} & \textbf{CHARANPREET SINGH}\\
+OMIO25S00038 & OMIO25S00010 & OMIO25S00012
+\end{tabular}\\[8pt]
+M.Tech (IoT and Autonomous Systems)\\
+Indian Institute of Information Technology, Sri City, Andhra Pradesh}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+\thispagestyle{empty}
+
+\begin{abstract}
+\noindent This report presents a small autonomous ground vehicle (AGV) as a complete, if modest, robotic-intelligence system: it \emph{senses} its environment with a camera and an ultrasonic sensor, \emph{interprets} what it sees (lane position, obstacles), \emph{decides} between following, recovering and stopping, \emph{acts} through a differential-drive controller, and is \emph{observed} by a cyber-physical monitoring layer with a digital twin. The platform is an ELEGOO Smart Robot Car V4 whose vision and decision code runs on a laptop over Wi-Fi. The perception stack is classical (HSV segmentation and three interchangeable lane-offset estimators: Hough, scanline and a two-tape gap estimator); obstacles are detected by colour and by an ultrasonic range sensor, and both are fused under a safety-first policy with three independent safety layers, the last of which lives in the vehicle firmware. A learning-based alternative (YOLOv8n-seg lane segmentation, trained on a domain-randomised synthetic dataset and fine-tuned on pseudo-labelled real frames) was built and compared with the classical detector. A digital twin mirrors the vehicle state, monitors its health, replays recordings and runs a what-if simulation of the real controller. In a simulator with exact ground truth the lane-offset error is 0.023--0.028 (normalised) with 20/20 closed-loop lane-following successes, and the fusion of camera and range sensor raised the stop rate for an obstacle the camera cannot see from 0/20 to 20/20. On the real car the vehicle completed a taped track and stopped for a red cup in every recorded run after bounded lane-recovery was added (14--21\,s of driving). A new control-delay study with the project's own controller shows that the camera delay of the real car is not what limits stability at the gains used, which redirects the explanation for the observed weaving. The learning-based detector agrees closely with the classical one on held-out real frames (mean offset difference 0.006--0.011) but is not better on the car and is about 200 times slower. The limits of the work are stated explicitly: real-car evidence consists of recorded behaviour without external ground truth, the digital twin was exercised only with a simulated robot, and the vehicle has no localisation or path planning.
+\end{abstract}
+
+\noindent\textbf{Keywords:} autonomous ground vehicle, robotic intelligence, lane following, sensor fusion, safety architecture, YOLOv8, cyber-physical systems, digital twin.
+
+\newpage
+
+%=====================================================================
+\section{Introduction}
+\subsection{Motivation}
+Autonomous guided vehicles move goods in factories, warehouses and hospitals, and the same ideas, sensing, interpretation, decision and control, underlie autonomous cars. A student-scale vehicle cannot match an industrial one in sensing quality or compute, but it exposes every problem of the full loop at a size that can be understood, instrumented and repeated: noisy and delayed sensors, a decision layer that must prefer safety over progress, a controller driving imperfect motors, and a communication link that can fail. This project treats the small vehicle as an experimental platform for the question \emph{what does it take for a low-cost robot to behave intelligently and safely on a simple task, and how can that behaviour be observed and trusted?}
+
+\subsection{A robotic-intelligence view of the project}
+\label{sec:ri}
+Following the standard agent view of robotics~\cite{russell2021,siegwart2011}, intelligence in a robot is not a single algorithm but the quality of the closed loop \emph{perceive $\rightarrow$ estimate $\rightarrow$ decide $\rightarrow$ act $\rightarrow$ monitor}. Figure~\ref{fig:loop} shows how the parts of this project map onto that loop. Each chapter of the report addresses one stage:
+
+\begin{itemize}
+\item \textbf{Perception} (Sec.~\ref{sec:perception}): turning pixels and echo times into a lane offset, obstacle detections and a range.
+\item \textbf{State estimation and decision} (Sec.~\ref{sec:decision}): deciding whether the evidence is good enough to keep moving, and arbitrating between behaviours (follow, recover, stop).
+\item \textbf{Control} (Sec.~\ref{sec:control}): turning the decision into wheel commands that are feasible for real motors, including the effect of delay.
+\item \textbf{Learning} (Sec.~\ref{sec:yolo}): replacing the hand-designed perception stage by a learned one and testing whether it is worth it.
+\item \textbf{Self-monitoring and the twin} (Sec.~\ref{sec:twin}): a cyber-physical layer that watches the robot, explains its decisions and predicts the outcome of parameter changes.
+\end{itemize}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  blk/.style={rectangle,draw=accent,rounded corners,fill=lightbox,minimum width=2.2cm,minimum height=1.0cm,align=center,font=\footnotesize},
+  env/.style={blk,fill=orange!15,draw=black!60},
+  mon/.style={blk,draw=black!60,dashed,fill=green!8,minimum width=4.2cm},
+  arr/.style={-{Stealth[length=2.2mm]},thick,accent}]
+\node[env] (env) at (0,0) {Environment\\track, obstacles};
+\node[blk] (sense) at (2.85,0) {Sense\\camera, ultrasonic};
+\node[blk] (perc) at (5.7,0) {Perceive\\offset, obstacles};
+\node[blk] (dec) at (8.55,0) {Decide\\fuse, arbitrate};
+\node[blk] (ctl) at (11.4,0) {Control\\PID, wheel mixing};
+\node[blk] (act) at (14.25,0) {Act\\motors, firmware};
+\draw[arr] (env)--(sense); \draw[arr] (sense)--(perc); \draw[arr] (perc)--(dec); \draw[arr] (dec)--(ctl); \draw[arr] (ctl)--(act);
+\draw[arr] (act.south) -- ++(0,-0.8) -| node[pos=0.25,below,font=\scriptsize]{the vehicle changes the environment} (env.south);
+\node[mon] (mon) at (8.55,2.2) {Monitor and twin\\health, record, what-if};
+\draw[arr,dashed,black!60] (perc.north) |- (mon.west);
+\draw[arr,dashed,black!60] (dec.north) -- (mon.south);
+\draw[arr,dashed,black!60] (mon.east) -| (ctl.north);
+\end{tikzpicture}
+\caption{The project as a perceive--decide--act loop. The dashed branch is the monitoring layer: it observes the loop and sends pause, E-STOP and bounded setting changes, but never sits between a sensor and a motor.}
+\label{fig:loop}
+\end{figure}
+
+\subsection{Problem statement and objectives}
+\textbf{Problem statement.} Design, build and evaluate a low-cost vision-guided autonomous ground vehicle that follows a marked path, stops for obstacles, survives sensor and link faults without unsafe behaviour, and exposes its internal state to a monitoring layer in real time.
+
+\noindent The objectives, and what was delivered against each, are listed in Table~\ref{tab:objectives}.
+
+\begin{table}[t]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}clX@{}}
+\toprule
+\# & Objective & Delivered\\
+\midrule
+1 & Detect the path from camera images & HSV mask + three offset estimators (Hough, scanline, gap); tested in simulation and on the real car\\
+2 & Detect obstacles and stop & Colour detector + ultrasonic, fused; 3-layer safety including firmware hard stop\\
+3 & Follow the path autonomously & PID steering, wheel-floor handling, slow-in-bends, bounded lane recovery; real runs completed\\
+4 & Evaluate rigorously & Simulation with exact ground truth, confidence intervals, delay study, recorded real runs\\
+5 & Monitor the vehicle in real time (CPS) & Telemetry hub, health rules, live dashboard, record/replay\\
+6 & Predict the effect of changes (twin) & Kinematic model and what-if simulation that runs the real controller\\
+7 & Explore learned perception & YOLOv8n-seg lane model, synthetic + real fine-tuning, fusion with the classical detector\\
+\bottomrule
+\end{tabularx}
+\caption{Project objectives and deliverables.}
+\label{tab:objectives}
+\end{table}
+
+\subsection{Scope}
+The vehicle follows a taped path and stops for obstacles; it does \emph{not} build a map, localise itself in a global frame, plan around obstacles or navigate to goals. Those capabilities are the natural next step and are discussed in Section~\ref{sec:future}. The report covers the work done up to the final evaluation; items that were designed but not validated on the target system are marked as such.
+
+\subsection{Contributions}
+\begin{enumerate}
+\item A layered perception--decision--control stack for a low-cost vehicle with a fail-safe firmware layer that is independent of the laptop and the radio link.
+\item Three lane-offset estimators with evidence, from simulation and from the real camera, about when each works and why the simulation-optimal one was not the one that worked on the car.
+\item A control-delay and gain study using the project's own controller, which bounds where the camera delay of this vehicle matters and where it does not.
+\item A learning-based lane detector trained from synthetic and pseudo-labelled real data and an honest comparison with the classical detector, including its failure modes.
+\item A monitoring digital twin (state mirror, health rules, record/replay, what-if prediction) with a scripted 175-second incident session used to check that the health and event logic reports each injected fault.
+\item Code, data and scripts to repeat every number in this report.
+\end{enumerate}
+
+\subsection{Organisation of the report}
+Section~\ref{sec:background} gives the background. Section~\ref{sec:arch} presents requirements, hardware and architecture. Sections~\ref{sec:perception}--\ref{sec:twin} describe the method module by module (perception, decision, control, learning, twin). Section~\ref{sec:impl} covers implementation and verification, Section~\ref{sec:setup} the experimental setup, Section~\ref{sec:results} the results, Section~\ref{sec:disc} the discussion, and Section~\ref{sec:future} the conclusion and future work.
+
+%=====================================================================
+\section{Background and Related Work}
+\label{sec:background}
+
+\subsection{Robot control architectures}
+A robot must connect sensing to action under time pressure. \emph{Deliberative} (sense--plan--act) architectures build a world model, plan on it and execute the plan; they are powerful but slow to react and fragile when the model is wrong. \emph{Reactive} architectures map sensor readings directly to actions; they are fast and robust but have no foresight. Brooks' subsumption architecture~\cite{brooks1986} layers simple reactive behaviours so that higher-priority layers (such as ``do not hit anything'') override lower ones (such as ``follow the path''). \emph{Hybrid} architectures combine a reactive layer with a slower planner~\cite{siegwart2011}. The vehicle in this project is reactive with subsumption-style safety layers: its behaviours are following, recovering and stopping, and the stop behaviours override the follower. It has no deliberative layer yet.
+
+\subsection{Perception for path following}
+Structured indoor path following is classically done with colour segmentation, edge detection~\cite{canny1986} and line fitting with the Hough transform~\cite{duda1972}, implemented with OpenCV~\cite{bradski2000}. These methods are cheap, deterministic and debuggable, but depend on hand-tuned thresholds. Learned perception is the alternative: ALVINN~\cite{pomerleau1989} steered a vehicle with a small neural network from camera images in 1989, and end-to-end driving networks followed~\cite{bojarski2016}. Single-stage detectors and segmenters of the YOLO family~\cite{redmon2016,jocher2023} are the usual choice for object detection and, in the segmentation variant, for region masks. Learned models need data; when real data is scarce, training on randomised synthetic images~\cite{tobin2017} is a common way to cover appearance variation, at the price of a simulation-to-reality gap that this project also measured (Sec.~\ref{sec:yoloresults}).
+
+\subsection{Control and the cost of delay}
+A feedback controller corrects the error between the desired and measured state; the PID law is the workhorse~\cite{astrom2008}. Delay in the loop reduces the usable gain: a controller that is well damped without delay can oscillate or diverge when the same gain acts on old measurements. A vehicle that receives video over Wi-Fi has such delay by construction, so quantifying it (Sec.~\ref{sec:delayresults}) is part of understanding what the robot can do.
+
+\subsection{Cyber-physical systems and digital twins}
+A cyber-physical system (CPS) couples computation, networking and physical processes~\cite{lee2008}. The AGV is one: a laptop, a radio link and a microcontroller control motors whose behaviour depends on floor, battery and load. A digital twin is a virtual counterpart of a physical system that is kept up to date with it and used to monitor, analyse and predict~\cite{grieves2017}. The twin here is a \emph{monitoring} twin: it mirrors the state, derives health from telemetry and predicts with a simulation, but it does not yet close a loop that automatically corrects the robot.
+
+\subsection{Safety in autonomous systems}
+Autonomous systems are judged by how they fail. The design rule followed here is that a missed obstacle costs more than a false stop, so doubt leads to stopping, and that the last safety layer must not depend on the components most likely to fail (the radio link and the laptop)~\cite{siegwart2011}.
+
+%=====================================================================
+\section{Requirements and System Architecture}
+\label{sec:arch}
+
+\subsection{Requirements}
+Table~\ref{tab:req} lists the requirements derived from the problem statement and the numbers used to test them.
+
+\begin{table}[t]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}llX@{}}
+\toprule
+ID & Requirement & Verification\\
+\midrule
+R1 & Estimate lane offset every frame; report ``lane lost'' instead of a wrong value & Simulated error vs ground truth; real-frame inspection\\
+R2 & Stop for an obstacle in the path, whatever its colour & Closed-loop trials with red and blue obstacles; range sensor\\
+R3 & No unsafe motion if the camera, range data or Wi-Fi link stops & Stale-data rules; firmware watchdog (0.5\,s); fake-robot tests\\
+R4 & Complete a taped track without human help & Recorded real-car runs\\
+R5 & Real-time monitoring with $\ge$8\,Hz update, pause and E-STOP & Dashboard loop rate; endpoint tests\\
+R6 & Predict the effect of a parameter change before applying it & What-if run uses the same controller code\\
+R7 & Reproducible results & Seeds, scripts, automated tests\\
+\bottomrule
+\end{tabularx}
+\caption{Requirements and how each was verified.}
+\label{tab:req}
+\end{table}
+
+\subsection{Hardware platform}
+The vehicle is an ELEGOO Smart Robot Car V4 (Table~\ref{tab:hw}). Its two processors divide the work: an ESP32 module streams the camera and relays commands; an Arduino UNO drives the motors and reads the ultrasonic sensor. All perception and decision code runs on a laptop. This split is itself a design decision: the laptop gives ample compute at the cost of a radio link that adds delay and can fail, which is why safety was pushed into the UNO firmware (Sec.~\ref{sec:decision}).
+
+\begin{table}[t]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Component & Role\\
+\midrule
+ESP32 camera module & MJPEG stream over Wi-Fi at about 8\,frames/s, 800$\times$600, roughly 125\,ms delay (measured in the vendor app); commands relayed over TCP port 100\\
+Arduino UNO R3 + TB6612 driver & Motor control, ultrasonic reading, firmware safety (25\,cm hard stop, 0.5\,s watchdog), run-time motor-polarity calibration\\
+Ultrasonic sensor (front) & Range ahead, status sent about 5 times per second\\
+4 DC motors, skid-steer & Differential drive; stall below about PWM 60 on the carpet used\\
+Laptop & OpenCV/NumPy vision, fusion, control, twin, dashboard; optional YOLOv8n-seg inference\\
+\bottomrule
+\end{tabularx}
+\caption{Hardware and the role of each part.}
+\label{tab:hw}
+\end{table}
+
+\subsection{Software architecture}
+Figure~\ref{fig:arch} shows the layers and the data that flow between them. The follower (perception, decision, control) is a single function called once per camera frame; the twin attaches to it through a reporter and never writes to the motors except through the same bounded interface that a human operator uses.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  b/.style={rectangle,draw=accent,rounded corners,fill=lightbox,minimum width=2.5cm,minimum height=0.9cm,align=center,font=\scriptsize,inner sep=2pt},
+  s/.style={b,fill=blue!12}, d/.style={b,fill=orange!18}, m/.style={b,fill=green!10,draw=black!60},
+  a/.style={-{Stealth[length=2mm]},thick,accent}]
+\node[s] (cam) at (0,1.1) {ESP32 camera\\MJPEG 8\,fps};
+\node[s] (us) at (0,-0.5) {Ultrasonic\\5\,Hz status};
+\node[b] (lane) at (3.4,1.1) {Lane detector\\mask $\rightarrow$ offset};
+\node[b] (obs) at (3.4,-0.5) {Obstacle detector\\colour (+YOLO)};
+\node[b] (fus) at (6.8,0.3) {Fusion, states\\\texttt{decide()}};
+\node[b] (pid) at (10.2,0.3) {PID + mixing\\wheel floor};
+\node[d] (ard) at (13.6,0.3) {Arduino UNO\\hard stop 25\,cm\\watchdog 0.5\,s};
+\node[d] (mot) at (13.6,-1.4) {Motors};
+\node[m] (hub) at (6.8,-1.9) {Telemetry hub\\history, record};
+\node[m] (health) at (3.4,-1.9) {Health rules\\chips, events};
+\node[m] (dash) at (6.8,-3.5) {Dashboard (browser)\\map, charts, controls};
+\node[m] (what) at (3.4,-3.5) {What-if twin\\same controller, simulated};
+\draw[a] (cam)--(lane); \draw[a] (cam.south east) -- (obs.north west); \draw[a] (us)--(obs);
+\draw[a] (lane.east) -| (fus.north west); \draw[a] (obs.east)-|(fus.south west);
+\draw[a] (fus)--(pid); \draw[a] (pid)--(ard); \draw[a] (ard)--(mot);
+\draw[a,dashed,black!60] (fus.south)--(hub.north); \draw[a,dashed,black!60] (hub)--(health); \draw[a,dashed,black!60] (hub)--(dash);
+\draw[a,dashed,black!60] (dash)--(what);
+\draw[a,dashed,black!60] (dash.east) -| (pid.south);
+\end{tikzpicture}
+\caption{Software and hardware architecture. Solid arrows: control path. Dashed arrows: monitoring path and operator commands (pause, E-STOP, apply settings). The firmware layer (orange) keeps working if everything on the laptop side fails.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Timing budget}
+Closed-loop behaviour depends on time, so the time constants of the system matter as much as the algorithms (Table~\ref{tab:timing}). Processing is negligible; the delay is in the camera and the radio.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Quantity & Value & Source\\
+\midrule
+Camera frame period / delay & about 125\,ms / about 125\,ms & vendor app, measured by the team\\
+Vision + decision per frame (320\,px) & 0.68\,ms mean & Table~\ref{tab:latency}\\
+Ultrasonic status rate & about 5\,Hz (200\,ms) & firmware\\
+Camera frame considered stale after & 0.6\,s & follower config\\
+Range data considered stale after & 0.8\,s & follower config\\
+Range debounce before a soft stop & 0.3\,s & follower config\\
+Firmware watchdog (no command $\rightarrow$ stop) & 0.5\,s & firmware\\
+Maximum lane-recovery arc & 1.0\,s & follower config\\
+\bottomrule
+\end{tabular}
+\caption{Time constants of the system.}
+\label{tab:timing}
+\end{table}
+
+\subsection{Capability map}
+Table~\ref{tab:capmap} summarises which robotic-intelligence capabilities the vehicle has, how each is realised, and where the evidence is. It also lists what is \emph{not} present; a robot's intelligence is as much defined by those absences.
+
+\begin{table}[t]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}lXl@{}}
+\toprule
+Capability & Realisation in this project & Evidence\\
+\midrule
+Perception & HSV segmentation, 3 lane estimators, colour obstacle detector, ultrasonic range & Sec.~\ref{sec:simlane}, \ref{sec:realcar}\\
+Sensor fusion & Safety-first rule fusion of camera and range & Sec.~\ref{sec:closed}\\
+Behaviour arbitration & Follow / recover / stop states, priority of safety & Sec.~\ref{sec:decision}\\
+Feedback control & PID on lane offset, wheel mixing with motor limits & Sec.~\ref{sec:delayresults}\\
+Fault tolerance & Staleness rules, debounce, firmware watchdog and hard stop & fake-robot tests, hand test\\
+Learning & YOLOv8n-seg lane segmentation, synthetic + real training & Sec.~\ref{sec:yoloresults}\\
+Self-monitoring & Health chips, event log, record/replay & Sec.~\ref{sec:twinresults}\\
+Prediction & What-if simulation with the real controller & Sec.~\ref{sec:twin}\\
+\midrule
+\emph{Absent} & Localisation, mapping, path planning, obstacle avoidance (only stopping), odometry (no encoders), learning on the robot & Sec.~\ref{sec:future}\\
+\bottomrule
+\end{tabularx}
+\caption{Robotic-intelligence capability map.}
+\label{tab:capmap}
+\end{table}
+
+%=====================================================================
+\section{Perception}
+\label{sec:perception}
+Perception converts raw measurements into quantities the decision layer can use. Here that means a normalised lane offset $e_t\in[-1,1]$ (the lane-centre column at the bottom of the image relative to the image centre, positive when the lane is to the right), a set of obstacle boxes with confidences, and a range $r_t$. All vision runs on a 320-pixel-wide copy of the frame.
+
+\subsection{Lane mask}
+The frame is blurred, converted to HSV and thresholded with a lane-colour range (presets for yellow, black, white, blue and green). A morphological open/close removes speckle, and only rows below a horizon line ($y>0.5H$) are kept so that walls and furniture are ignored. If too few mask pixels remain the lane is reported \emph{lost}; reporting ``lost'' rather than a poor guess is the most important property of this stage, because the decision layer can only be safe if perception admits ignorance.
+
+\subsection{Three offset estimators}
+All estimators share the mask and output $e_t$; they differ in what they assume about the lane.
+
+\paragraph{Hough.} Canny edges of the mask, probabilistic Hough segments, near-horizontal segments discarded, each remaining segment extrapolated to the bottom row, and the length-weighted mean of those columns taken as the lane centre (Algorithm~\ref{alg:hough}). It is accurate for a thin line.
+
+\begin{algorithm}[t]
+\caption{Hough lane offset}
+\label{alg:hough}
+\begin{algorithmic}[1]
+\State $M\leftarrow$ HSV mask of ROI; $E\leftarrow \mathrm{Canny}(M)$
+\State $S\leftarrow$ probabilistic Hough segments of $E$; drop $|\text{angle}|<\theta_{min}$
+\State extrapolate each segment to the bottom row of the ROI: $x_i$
+\State $x\leftarrow \sum_i \ell_i x_i/\sum_i \ell_i$ ($\ell_i$ = segment length);\quad $e\leftarrow (x-W/2)/(W/2)$
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Scanline.} For wide tape seen from a low camera the two long edges converge, and the length-weighted mean of their extrapolated columns is biased toward the longer edge. The scanline estimator instead finds, on rows at fractions $\{0.65,0.75,0.85,0.95\}$ of the ROI height, the widest run of mask pixels and takes its midpoint $c_k$:
+\begin{equation}
+x=\frac{\sum_k w_k c_k}{\sum_k w_k},\quad w_k=\text{row fraction},\quad e=\frac{x-W/2}{W/2}.
+\end{equation}
+
+\paragraph{Gap (two edge tapes).} The final track is a dark centre strip between two green tapes. In dim light the dark strip is hard to separate from shadowed carpet, but green is distinct in hue. On each row the two widest runs (width $\ge0.04W$) are the tapes and the lane centre is the middle of the gap, $c_k=(a_k+b_k)/2$, with $a_k$ the end of the left run and $b_k$ the start of the right one. A running gap estimate $g_k\leftarrow0.7g_k+0.3(b_k-a_k)$ is kept per row. In a bend one tape leaves the view; the detector then uses the visible tape and the stored gap, $c_k=a_k+g_k/2$ or $c_k=b_k-g_k/2$, for at most 12 consecutive frames, after which the lane is declared lost. This is a small example of \emph{model-based perception}: a remembered geometric prior fills in for a missing observation, but only for a bounded time.
+
+\subsection{Obstacle detection}
+Red blobs are found with two HSV hue bands (red wraps around $H{=}0$), morphology and connected components of area $\ge400$\,px; the confidence is $c=\min(1,\text{area}/0.05HW)$. A detection counts as \emph{in path} if it overlaps a central corridor of width $0.5W$ and is close (its base is low in the image or its area is large). On the low real camera the base of an object sits near the horizon even when it is close, so the thresholds were relaxed to base $>0.5H$ or area $>4\%$, and detections below $c=0.3$ are ignored (this removed a false alarm from a brown door scoring 0.20). The detector only recognises red; the range sensor covers the other colours. A YOLO-based object detector can be dropped in with the same interface.
+
+\subsection{Range sensing}
+The ultrasonic sensor returns the distance to the nearest echo in a narrow cone. It sees straight ahead only, can miss soft or angled surfaces (no echo is reported as clear), and on the real car produced short false readings (Sec.~\ref{sec:realcar}). The software therefore treats a range reading as evidence that must persist rather than as a command.
+
+%=====================================================================
+\section{Decision Making and Safety Arbitration}
+\label{sec:decision}
+\subsection{Fusion policy}
+The decision function receives the lane result, the obstacle detections and the range, together with the age of each, and returns wheel commands or a stop with a reason. Algorithm~\ref{alg:fusion} gives it. The asymmetry of costs is built in: any single piece of evidence for danger, or the \emph{absence} of fresh evidence, stops the vehicle, whereas continuing requires a lane estimate and fresh data from every sensor.
+
+\begin{algorithm}[t]
+\caption{Fusion decision (per frame)}
+\label{alg:fusion}
+\begin{algorithmic}[1]
+\State detect lane $\to(e_t,\text{found})$; detect obstacles $\to B_t$ (keep $c\ge\tau$)
+\State $v\leftarrow \exists\, b\in B_t:\ \texttt{in\_path}(b)$;\quad $\rho\leftarrow$ debounced range hit;\quad $\sigma\leftarrow$ camera or range data stale
+\If{paused or E-STOP} \State stop \Comment{operator has priority}
+\ElsIf{$\sigma$} \State stop (``no fresh data'')
+\ElsIf{$v$ \textbf{or} $\rho$} \State stop (``obstacle'')
+\ElsIf{lane not found}
+  \State \textbf{if} recovery allowed \textbf{then} arc toward the last steering side \textbf{else} stop (``lane lost'')
+\Else \State steer with PID; speed from $|\bar e_t|$
+\EndIf
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Behaviour state machine}
+Figure~\ref{fig:fsm} shows the behaviours as a state machine. The \emph{reason} string that accompanies every command is the system's explanation of its own behaviour; it is shown on the dashboard, written to the log and used by the health monitor, which makes a stop diagnosable after the fact.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  node distance=1.5cm and 2.0cm,
+  st/.style={circle,draw=accent,fill=lightbox,minimum size=1.55cm,align=center,font=\scriptsize,inner sep=1pt},
+  stop/.style={st,fill=red!10,draw=red!60!black},
+  op/.style={st,fill=gray!15,draw=black!60},
+  a/.style={-{Stealth[length=2mm]},thick,accent},font=\scriptsize]
+\node[st] (f) {FOLLOW\\lane PID};
+\node[st,right=2.8cm of f] (r) {RECOVER\\arc $\le1$\,s};
+\node[stop,below=1.7cm of f] (o) {STOP\\obstacle};
+\node[stop,right=2.8cm of o] (l) {STOP\\lane lost};
+\node[stop,left=2.3cm of o] (s) {STOP\\stale data};
+\node[op,left=2.3cm of f] (p) {PAUSED\\E-STOP};
+\draw[a] (f) to[bend left=12] node[above]{lane lost, last steer $>0.1$} (r);
+\draw[a] (r) to[bend left=12] node[below]{lane found} (f);
+\draw[a] (r) -- node[right]{timeout} (l);
+\draw[a] (f) to[bend left=12] node[left]{in-path or debounced range} (o);
+\draw[a] (o) to[bend left=12] node[right]{clear} (f);
+\draw[a] (f) to[bend right=18] node[above,sloped]{no fresh frame/range} (s);
+\draw[a] (s) to[bend right=18] node[below,sloped]{data fresh} (f);
+\draw[a] (f) to[bend left=12] node[above]{operator} (p);
+\draw[a] (p) to[bend left=12] node[below]{resume / clear} (f);
+\draw[a] (l) to[bend right=12] node[right]{lane found} (f);
+\end{tikzpicture}
+\caption{Behaviour state machine of the vehicle. Red states stop the motors. The operator states take priority over every other state.}
+\label{fig:fsm}
+\end{figure}
+
+\subsection{Debounce and staleness}
+Two small rules matter more than they look. First, a short-range reading below the stop distance (30\,cm) must persist 0.3\,s before it stops the car, except for readings below 60\% of the stop distance, which stop it at once; this removes isolated false echoes without delaying a real emergency much. Second, every data source carries an age: a camera frame older than 0.6\,s or range data older than 0.8\,s stops the vehicle. A controller that keeps acting on a frozen frame is the classic way for a networked robot to crash.
+
+\subsection{Three safety layers}
+\begin{enumerate}
+\item \textbf{Python fusion} (laptop): the policy above.
+\item \textbf{Operator layer} (dashboard): Pause and a latched E-STOP, routed through the same laptop.
+\item \textbf{Firmware layer} (Arduino UNO): independently stops forward motion when the ultrasonic reads under 25\,cm and stops the motors 0.5\,s after the last command, so a Wi-Fi drop, a crashed program or a closed laptop leaves the car stationary.
+\end{enumerate}
+Only the third layer survives failure of the first two. This mirrors Brooks' principle of independent layers~\cite{brooks1986}: the lowest layer is the simplest and cannot be disabled from above.
+
+%=====================================================================
+\section{Motion Control}
+\label{sec:control}
+\subsection{Vehicle model}
+The car is a skid-steer differential drive. For left and right wheel speeds $v_L,v_R$ and effective track $b$, the body velocity and yaw rate are
+\begin{equation}
+v=\frac{v_L+v_R}{2},\qquad \omega=\frac{v_R-v_L}{b},\qquad
+\dot x=v\cos\theta,\ \ \dot y=v\sin\theta,\ \ \dot\theta=\omega .
+\end{equation}
+Each wheel speed is proportional to its PWM command above a dead band, $v_i=\operatorname{sgn}(u_i)\,v_{max}\min(|u_i|,255)/255$ for $|u_i|\ge40$ and $0$ otherwise, with $v_{max}=0.35$\,m/s at PWM 255 and $b=0.14$\,m (placeholders taken from the twin's defaults; they were not calibrated on the track). This is the model used by both the digital twin and the delay study.
+
+\subsection{Steering law}
+The offset is smoothed, $\bar e_t=\alpha e_t+(1-\alpha)\bar e_{t-1}$, and passed to a PD controller (the integral gain is zero), $s_t=-\big(K_p\bar e_t+K_d\,\Delta\bar e_t/\Delta t\big)$, clipped to $[-1,1]$. Wheel commands are $L=P-\delta$, $R=P+\delta$ with $\delta=g_{turn}\,s_t\,P_0$ for base PWM $P_0$. The gains used on the real car were $K_p=0.4$, $K_d=0.05$, $g_{turn}=0.4$, smoothing weight $\alpha=0.5$ at PWM 80--90.
+
+\subsection{Compensating for motor limits}
+Three changes came from real-car tests rather than theory, and illustrate that control design starts from the actuator:
+\begin{itemize}
+\item \emph{Wheel floor.} The motors stall below $P_{min}\approx60$. If one wheel would fall below it, the other is raised by the shortfall so the wheel \emph{difference}, hence the turn rate, is preserved.
+\item \emph{Slow in bends.} The base speed is $P=\max(P_{min}{+}5,\ P_0(1-g_{slow}|\bar e_t|))$ with $\delta$ still computed from the nominal $P_0$. A first version that also scaled $\delta$ removed steering power exactly where it was needed and the lane was lost.
+\item \emph{Recovery arc.} If the lane is lost, the last steering magnitude was above 0.1, no obstacle is flagged and range data is fresh, the car arcs toward the last steering side (inner wheel 0, outer wheel 70) for at most 1\,s and then stops. Recovery is a small piece of \emph{memory} in an otherwise reactive controller: it acts on the last known state, not on the current observation, and it is time-limited so that it cannot run blind.
+\end{itemize}
+
+\subsection{Delay in the loop}
+With about 125\,ms of camera delay and a frame every 125\,ms, the controller acts on information that is on average about 190\,ms old. Whether this matters depends on the loop gain: the product of the controller gain, the camera-geometry gain from lateral displacement to normalised offset, and the vehicle speed sets how fast the error is corrected, and the delay sets how long the correction acts on outdated information. The study in Section~\ref{sec:delayresults} measures this boundary with the project's own controller instead of assuming it.
+
+%=====================================================================
+\section{Learning-Based Perception: YOLOv8n-seg Lane Segmentation}
+\label{sec:yolo}
+\subsection{Motivation}
+Classical lane detection fails in a predictable way: a threshold tuned for one lighting condition breaks in another (Sec.~\ref{sec:simlane}, ``very dim''). A learned segmenter can in principle generalise over appearance. The question tested here is not whether a neural network \emph{can} find the lane, which is well established~\cite{pomerleau1989,bojarski2016}, but whether, on a small vehicle with a small self-collected dataset, it \emph{improves} on a tuned classical detector and at what cost.
+
+\subsection{Model and output definition}
+YOLOv8n-seg~\cite{jocher2023} (the smallest segmentation variant, about 3 million parameters) predicts a mask for a \emph{lane band}. The steering offset is defined exactly as in the classical scanline and gap estimators: the centre of the band on rows at fractions 0.65--0.95 of the region of interest. This keeps the rest of the controller unchanged, so any difference in behaviour is due to perception only. For a single wide tape the band is the tape; for two edge tapes it spans outer edge to outer edge, so its centre is the centre of the gap.
+
+\subsection{Data}
+\paragraph{Synthetic data.} A generator renders lanes with randomised colour, floor texture, camera pose and tilt, brightness and obstacles, and produces exact polygon labels (800 training, 150 validation, 200 test images). This is domain randomisation~\cite{tobin2017}: it trades realism for coverage.
+\paragraph{Real data.} Raw frames were captured from the car's camera while it was pushed along the track (black wide tape, green edge tapes, and an additional off-centre set with the car deliberately placed away from the lane centre). They were \emph{pseudo-labelled} by the classical detector, which means the labels inherit its mistakes. A cleaning script rejects labels that are empty after post-processing, thin slivers or ragged outlines; the rejected pairs were reviewed on contact sheets and moved by script. Table~\ref{tab:yolodata} gives the counts.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Set & kept & emptied & sliver & ragged & empty frames\\
+\midrule
+black tape bursts & 243 & 21 & 31 & 14 & --\\
+off-centre bursts & 139 & 50 & 86 & 21 & 11\\
+\bottomrule
+\end{tabular}
+\caption{Automatic label screening of the pseudo-labelled real frames (counts of image-label pairs). Rejected pairs were moved to a separate folder after inspection of contact sheets.}
+\label{tab:yolodata}
+\end{table}
+
+\subsection{Training protocol}
+(1) Train from the COCO-pretrained segmentation weights on the synthetic set for 12 epochs on a CPU. (2) Fine-tune on the cleaned real frames (the training script defaults to 30 epochs). A second fine-tune on the combined set (black-tape and off-centre frames) raised the number of off-centre validation frames with a lane found from 24 of 27 to 27 of 27 (Sec.~\ref{sec:yoloresults}). 
+
+\subsection{Fusion with the classical detector}
+Because a learned model can fail silently, three fusion modes were implemented: \emph{hsv-first} (use the classical offset when its lane is found and fall back to YOLO otherwise), \emph{yolo-first}, and \emph{average}. The real-car runs used hsv-first with YOLO as backup. The detector source is logged so that one can tell how often the learned model actually drove the car.
+
+%=====================================================================
+\section{Cyber-Physical Monitoring and Digital Twin}
+\label{sec:twin}
+\subsection{Purpose and structure}
+A robot that cannot be observed cannot be trusted or debugged. The monitoring layer turns the control loop into a stream of telemetry samples, checks them against health rules and shows them live. The twin adds a model of the vehicle so that settings can be compared before they are applied. Table~\ref{tab:twinparts} lists the four parts.
+
+\begin{table}[t]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Part & What it does\\
+\midrule
+State mirror & Every control cycle the loop reports wheel commands, range, lane offset, detections and link/camera ages. The twin integrates the commands with the kinematic model of Sec.~\ref{sec:control} to estimate pose, drawn on a top-down map.\\
+Health monitor & Converts telemetry into status chips and an event log: link, camera age, ultrasonic age, unstable echo, lane, loop rate, and state changes.\\
+Predictive what-if & Runs the \emph{same controller code} (lane detector, fusion, PWM mixing) against a simulated camera and track with candidate speed, turn gain, $K_p$, curvature and obstacle. ``Apply to robot'' pushes bounded settings (PWM 50--200, turn gain 0.1--1.5, $K_p$ 0.1--4) to the running loop.\\
+Record / replay & Writes every sample to a JSON-lines file; the same dashboard can replay it.\\
+\bottomrule
+\end{tabularx}
+\caption{Parts of the digital twin.}
+\label{tab:twinparts}
+\end{table}
+
+\subsection{Health rules}
+The health monitor is deliberately simple and readable. The camera chip is green below 0.5\,s of frame age, amber below 1.5\,s and red beyond; the ultrasonic chip uses the same thresholds on status age; the \emph{echo} chip warns when at least 6 of the last 24 range samples change between valid and invalid (a symptom of an unreliable sensor); the lane chip turns amber on a lost lane and red after 1\,s; the loop chip is green at $\ge8$\,Hz and amber at $\ge4$\,Hz. A chip that changes level writes an event, as does every change of the control \emph{reason}.
+
+\subsection{Data flow and interfaces}
+A reporter in the control loop publishes each sample to a telemetry hub, which keeps a rolling history, evaluates the health rules and fans samples out to subscribers. A small HTTP server exposes a Server-Sent-Events stream of samples, an MJPEG stream of the annotated camera image, a state and history API, and command endpoints (pause, E-STOP, apply, what-if, record). Commands require a token when the dashboard is reachable from other devices, because anyone who can reach an unprotected E-STOP button can also press it.
+
+\subsection{What is measured, modelled and predicted}
+The twin separates three kinds of information, which the dashboard labels. \emph{Measured:} range, frame age, link state, lane offset and detections from real images, and the commands actually sent. \emph{Modelled:} pose. The car has no wheel encoders, so pose is dead-reckoned from the commands and drifts, and skid steering slips so heading error grows with turning. \emph{Predicted:} the what-if run uses a simulated camera and a perfect ultrasonic, so it should be used to compare settings against each other, not to read absolute centimetres. The honest description is a \emph{monitoring twin with open-loop state estimation and a simulation-based what-if model}; closing the loop would require wheel encoders or visual odometry to compare predicted and measured pose.
+
+%=====================================================================
+\section{Implementation and Verification}
+\label{sec:impl}
+\paragraph{Languages and libraries.} Python with OpenCV~\cite{bradski2000} and NumPy for vision and control; Ultralytics for YOLOv8n-seg~\cite{jocher2023}; the standard library for the telemetry hub and HTTP server; a single HTML/JavaScript page for the dashboard; C++ (Arduino) for the firmware.
+
+\paragraph{Simulator.} A 2D pinhole-camera simulator renders a yellow lane ribbon on a grey floor, with red, blue or green box obstacles, and provides exact ground truth for lane offset and obstacle boxes. A unicycle model closes the loop. It replaced the originally planned Gazebo/ROS2 simulation~\cite{koenig2004,macenski2022} because it runs on any laptop and gives ground truth for every sample; ROS2 nodes were written but were only tested against a stubbed \texttt{rclpy}, not on a real ROS2 installation.
+
+\paragraph{Fake robot.} A software imitation of the ESP32 and UNO (TCP command port, MJPEG camera, ultrasonic status, watchdog, hard stop) lets the whole control code be tested without hardware. The same fake robot serves the dashboard demonstration.
+
+\paragraph{Automated tests.} The CV library has 59 tests (detectors, estimators, fusion, simulator, metrics, ROS2 nodes against a stub). The vehicle project has 51 tests, 20 of them for the twin (kinematics, health rules, hub, recording, what-if, every server endpoint including the event stream, token enforcement, and an end-to-end run where the twin pose follows a fake robot). The YOLO experiment has 19 tests (geometry, labels, synthetic data, fusion, follower) that do not need PyTorch. Tests do \emph{not} replace the real-car runs: the Arduino sketches were compiled and run on the real car, but the dashboard was not run against the real vehicle in the evaluation reported here.
+
+\paragraph{Reproducibility.} All simulation results use fixed seeds and are regenerated by scripts (Appendix~\ref{app:repro}).
+
+%=====================================================================
+\section{Experimental Setup}
+\label{sec:setup}
+\paragraph{Simulation, perception.} Seed 0, shared samples across conditions. Lane accuracy: 200 random lane/pose samples per condition at 320\,px (clean, dim, bright, noisy, dim+noisy, very dim, heavy noise). Detection: 400 random scenes with red-only and mixed-colour obstacles at IoU\,$\ge0.5$. Closed loop: 20 trials per scenario with Wilson 95\% intervals~\cite{wilson1927}. Latency: 200 iterations on the development machine (2-core cloud x86 CPU).
+
+\paragraph{Simulation, delay study.} The \emph{real} \texttt{LaneFollower} (settings of the car: PWM 90, turn gain 0.4, $K_d$ 0.05, smoothing 0.5, minimum PWM 60, slow gain 0.6, recovery 1\,s) drives the twin's kinematic model along a sinusoidal ribbon of 5\,m length (curvature amplitude 0.2 or 0.4). The controller runs once per camera frame at 8\,frames/s on an image rendered from the pose \emph{delay} seconds earlier, and holds its command until the next frame. We swept delay (0--750\,ms), $K_p$ (0.4--6.0), turn gain (0.4--1.5) and frame rate (3--30\,fps). An ``oscillation'' is counted when the offset changes sign at least 10 times with $|e|\ge0.1$.
+
+\paragraph{Real car.} Two tracks: first a wide black tape on beige carpet, then a narrower black strip bordered by two green tapes. A red cup served as the obstacle. Still frames and screen recordings of the live debug view (10\,fps, 320$\times$240) were kept: seven track runs with progressively changed settings and one hand test for the range sensor. There is \emph{no external ground truth} for the lane position on the real car, so real-car results are behaviour counts read from the recordings by a script (colour tests and OCR of the overlay with a 3-sample majority filter), not accuracy figures; counts are approximate and the recordings are kept for checking.
+
+\paragraph{Learning experiment.} Synthetic test set: 200 images (164 with a lane, 36 without). Real frames: held-out frames from the same capture bursts (48 black-tape and 27 off-centre frames with a lane, 4 and 6 without), compared with the offset of the classical detector, which was also the labeller. This measures \emph{agreement with the teacher}, not accuracy.
+
+\paragraph{Digital twin.} A 175-second session recorded from the \emph{simulated} robot running the real control code, with seven scripted incidents (obstacle, pause, camera stall, blue obstacle with unreliable ultrasonic, lost lane markings, second obstacle, E-STOP) and a settings change. The session is replayed in the dashboard; the evaluation checks that each incident is reported.
+
+%=====================================================================
+\section{Results}
+\label{sec:results}
+
+\subsection{Simulation: lane perception}
+\label{sec:simlane}
+Table~\ref{tab:lane} and Figure~\ref{fig:laneerr} show the lane-offset error of the Hough estimator. Detection is 100\% in every condition except \emph{very dim} light, where the fixed HSV thresholds find no lane (0\%, Fig.~\ref{fig:qual}). Noise and moderate brightness changes barely affect the error (MAE 0.023--0.028 in units of half the image width). This failure is the argument for learned perception in Section~\ref{sec:yolo}.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Condition & Detected & MAE & RMSE & P95\\
+\midrule
+clean & 100\% & 0.025 & 0.032 & 0.059\\
+dim & 100\% & 0.024 & 0.030 & 0.054\\
+bright & 100\% & 0.023 & 0.029 & 0.056\\
+noisy & 100\% & 0.026 & 0.033 & 0.059\\
+dim+noisy & 100\% & 0.023 & 0.029 & 0.053\\
+very dim & 0\% & -- & -- & --\\
+heavy noise & 100\% & 0.028 & 0.034 & 0.061\\
+\bottomrule
+\end{tabular}
+\caption{Lane-offset error (Hough, normalised units, 200 samples per condition, 320\,px).}
+\label{tab:lane}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.6\linewidth]{figs/lane_error_by_condition.png}
+\caption{Lane-offset error by condition (Hough estimator, simulation).}
+\label{fig:laneerr}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/qualitative.png}
+\caption{Simulator views. Top: lane detection in clean, dim and heavy-noise conditions. Bottom: very dim light (lane lost) and the colour obstacle detector with red and mixed-colour obstacles (green = ground truth).}
+\label{fig:qual}
+\end{figure}
+
+\paragraph{Estimator comparison.} On the simulated thin ribbon the Hough estimator is about twice as accurate as the scanline estimator (MAE 0.023--0.028 against 0.055; Table~\ref{tab:ablation}), because the ground truth is defined at the bottom row to which Hough extrapolates, whereas the scanline averages rows above it. The scanline estimator is therefore \emph{not} better in simulation; it was adopted because of the real-camera failure in Section~\ref{sec:realcar}. The lesson for robot perception is that the best estimator on a simulator is not necessarily the best on the sensor.
+
+\input{tab_ablation.tex}
+
+\subsection{Simulation: obstacles and closed loop}
+\label{sec:closed}
+For red obstacles the colour detector reaches precision 0.98 and recall 0.83 ($F_1=0.90$; 507 true positives, 12 false positives, 104 false negatives; Fig.~\ref{fig:pr}). With mixed-colour obstacles recall falls to 0.25 (precision 0.99) because only red is recognised. Deciding whether a detection is \emph{in the path} is harder than detecting it: in-path precision is 0.38 and recall 0.58 for red obstacles (accuracy 0.89).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.55\linewidth]{figs/detection_pr.png}
+\caption{Precision and recall of the colour detector at IoU\,$\ge0.5$.}
+\label{fig:pr}
+\end{figure}
+
+Table~\ref{tab:closed} summarises the closed-loop trials. Lane following succeeds 20/20 (mean cross-track error 0.016\,m, converging from a 23\,cm start offset to below 1\,cm), also with image noise. An on-lane red obstacle is stopped 20/20 times by vision only, range only and fusion. A \emph{blue} obstacle is missed by vision alone (0/20) but stopped by the range sensor and by fusion (20/20): this is the reason for fusing. For an off-lane obstacle, fusion avoids a false stop in 18/20 trials (90\%, CI 70--97\%); the price of a safety-first policy is a few unnecessary stops.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}llcc@{}}
+\toprule
+Scenario & Configuration (colour) & Success & 95\% CI\\
+\midrule
+lane only & fusion (red) & 20/20 & 84--100\%\\
+lane only, noise 15 & fusion (red) & 20/20 & 84--100\%\\
+on-lane obstacle & fusion (red) & 20/20 & 84--100\%\\
+on-lane obstacle & vision only (red) & 20/20 & 84--100\%\\
+on-lane obstacle & range only (red) & 20/20 & 84--100\%\\
+on-lane obstacle & fusion (blue) & 20/20 & 84--100\%\\
+on-lane obstacle & vision only (blue) & 0/20 & 0--16\%\\
+on-lane obstacle & range only (blue) & 20/20 & 84--100\%\\
+off-lane obstacle & fusion (red) & 18/20 & 70--97\%\\
+\bottomrule
+\end{tabular}
+\caption{Closed-loop results in simulation; no collisions occurred in any trial. Criteria: lane only = reach 4\,m within 0.20\,m cross-track error after 3\,s; on-lane = stop with a gap of at least 0.15\,m; off-lane = reach 4\,m without a false stop.}
+\label{tab:closed}
+\end{table}
+
+
+
+\paragraph{Corridor width.} Without a range sensor, a wider ``in my path'' corridor makes camera-only false stops more frequent: the no-false-stop rate for an off-lane obstacle falls from 100\% at corridor fractions 0.2--0.4 to 90\% at 0.5 and 70\% at 0.6, while stops for on-lane obstacles stay at 100\% (Fig.~\ref{fig:corridor}). This is the classic trade-off between missed detections and false alarms, here controlled by one parameter.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.5\linewidth]{figs/corridor_sweep.png}
+\caption{Sensitivity to the corridor width (camera only).}
+\label{fig:corridor}
+\end{figure}
+
+\subsection{Computation}
+At 320\,px the full vision pipeline takes 0.68\,ms per frame and at 640\,px 2.2\,ms on the development machine (Table~\ref{tab:latency}; an earlier run gave 0.9 and 3.8\,ms, so absolute values vary by about a factor of two between sessions). On the real car the limit is the camera (about 8\,fps and 125\,ms of delay), not computation. A Raspberry Pi would be slower; this was not measured.
+
+\input{tab_latency.tex}
+
+\subsection{Control delay and gain study}
+\label{sec:delayresults}
+Figure~\ref{fig:delay} shows the outcome of the study defined in Section~\ref{sec:setup}. Three findings follow.
+\begin{enumerate}
+\item \textbf{At the gains used on the car ($K_p=0.4$, turn gain 0.4) the loop is insensitive to delay} in this model: the mean cross-track error stays at 1.2--1.7\,cm from no delay to 750\,ms (right panel). There was no oscillation at any delay, and frame rates from 3 to 30\,fps made no difference to the result.
+\item \textbf{Oscillation appears when gain and delay grow together.} With turn gain 0.4 it starts at 750\,ms for $K_p=3$ and at 500\,ms for $K_p=6$; with turn gain 1.0 it starts at 750\,ms for $K_p=1.2$ and at 250\,ms for $K_p\ge3$; with turn gain 1.5 it starts at 500\,ms for $K_p=1.2$ and at 250\,ms for $K_p\ge3$. At the larger delays the vehicle also loses the lane (up to 92\% of the frames at 750\,ms) and some runs do not finish. This is the standard behaviour of a delayed feedback loop~\cite{astrom2008}: the achievable gain falls as the delay grows.
+\item \textbf{Higher gains are better when the delay is small.} At zero delay the mean error falls from 1.2\,cm (kp 0.4) to 0.37\,cm (kp 1.2) and to below 0.1\,cm for $K_p\ge3$. The gains on the car are low, so they are safe against delay, but they are not accurate.
+\end{enumerate}
+\emph{Consequence.} The weaving seen on the real car (Sec.~\ref{sec:realcar}) is \emph{not} explained by the camera delay alone: the delay would have to be several times larger, or the loop gain several times higher, for oscillation to appear in this model. What the model leaves out are the likely suspects: dead band and stiction in the motors, skid slip, the strong geometric amplification of lateral error by a camera mounted a few centimetres above the floor, and noise in the offset. We did not test these; the study narrows the search but does not close it. It also shows that the safe direction for improving accuracy is to raise gain moderately ($K_p\approx1.2$ at 125--250\,ms), which has not been tried on the car.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/delay_stability.png}
+\caption{Control delay and gain study (simulation, the real controller, sinusoidal track, curvature 0.2). Left: mean cross-track error for nine gain settings and four delays at 8\,frames/s; * = steering oscillation, $\dagger$ = the run did not finish within 60\,s. Right: the setting used on the car and the next higher gain against delay.}
+\label{fig:delay}
+\end{figure}
+
+\subsection{Real car}
+\label{sec:realcar}
+Figure~\ref{fig:setup} shows the track, the obstacle and the live debug view from the real car.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.92\linewidth]{figs/real_setup.png}
+\caption{Real-car views. Top: frames from the car's low camera (green edge tapes with a dark strip; the red cup obstacle; the earlier wide black tape). Bottom: the live debug window with the estimated lane (red line) against the image centre (white), detected segments (green) and the obstacle box.}
+\label{fig:setup}
+\end{figure}
+
+\paragraph{Wide black tape: Hough versus scanline.} With the low camera the wide tape fills much of the lower image. Figure~\ref{fig:black} compares the two estimators on six frames. The Hough estimate was biased toward the longer tape edge (for example $+0.35$ where the tape is roughly centred, against $+0.02$ for the scanline, and $-0.10$ against $-0.34$ for a tape bending left). There is no ground truth, so this is a plausibility check by eye; the scanline centre lies visibly on the tape in all six frames.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/real_frames_black_tape.png}
+\caption{Six real frames, wide black tape. Top: Hough. Bottom: scanline. Red line = estimated lane centre, white = image centre.}
+\label{fig:black}
+\end{figure}
+
+\paragraph{Green edge tapes.} In the dim indoor light the dark strip is not separable from shadowed carpet (Fig.~\ref{fig:green}, top: the black-preset scanline gives offsets such as $+0.46$ and $+0.52$ where the lane is near the centre), while green is distinct and the gap estimator places the centre between the tapes in all seven frames (bottom). Where the cup is directly ahead it is detected and flagged as in the path.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/real_frames_green_tape.png}
+\caption{Seven real frames, green edge tapes. Top: scanline on the dark strip. Bottom: gap estimator on the green tapes, with obstacle detections.}
+\label{fig:green}
+\end{figure}
+
+\paragraph{Track runs.} Table~\ref{tab:runs} lists the recorded runs and Figure~\ref{fig:timeline} shows each as a timeline. The driving phase is the part before the first obstacle stop of 2\,s or more (the car reaching the cup, or a false stop).
+
+\begin{table}[t]
+\centering\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}cp{4.7cm}rlrcccccc@{}}
+\toprule
+Run & Settings (PWM 80 unless noted) & Drive (s) & Ends at & Found & Lost/arcs & Range & Stale & Flips & mean $|e|$\\
+\midrule
+hand & as run 7, hand ahead & 10.0 & hand (range) & 100\% & 0 / 0 & 0 & 0 & 0 & 0.30\\
+1 & default PID (kp 1.2, kd 0.15), no recovery & 31.6 & false door stop & 37\% & 1 / 0 & 1 & 0 & 4 & 0.31\\
+2 & turn 1.0, kp 0.8, no recovery & 18.4 & lane lost, parked & 23\% & 1 / 0 & 0 & 0 & 1 & 0.20\\
+3 & turn 0.5, kp 0.5, smooth, recovery & 14.0 & cup & 81\% & 2 / 2 & 3 & 0 & 4 & 0.51\\
+4 & turn 0.4, kp 0.4, smooth, recovery & 14.4 & cup & 76\% & 4 / 4 & 2 & 1 & 6 & 0.55\\
+5 & + slow-in-bends v1 (PWM 90) & 14.2 & cup & 84\% & 2 / 2 & 2 & 0 & 4 & 0.28\\
+6 & slow-in-bends v2 (keeps wheel difference) & 21.4 & cup & 87\% & 2 / 3 & 6 & 1 & 6 & 0.49\\
+7 & + range debounce, 1.5 s timeout & 19.0 & cup & 90\% & 1 / 1 & 2 & 0 & 1 & 0.44\\
+\bottomrule
+\end{tabular}
+\caption{Recorded real-car runs (counts from the overlays at 5\,Hz, OCR; approximate). Drive = time before the first obstacle stop of at least 2\,s. Found = share of the driving phase with a lane estimate. Lost/arcs = lane-loss episodes / recovery arcs. Range = stops caused by a range reading. Flips = changes of sign of the offset when $|e|\ge0.15$ (a weaving measure). Run 1: the command used was not recorded; the table lists the defaults of that code version.}
+\label{tab:runs}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/real_car_timeline.png}
+\caption{Timeline of each real-car run from the recorded overlays: green = following, orange = recovery arc, purple = lane lost (stopped), red = vision stop, blue = range stop, grey = stale data or unreadable.}
+\label{fig:timeline}
+\end{figure}
+
+\input{tab_real_text.tex}
+
+\paragraph{Hand test of the range sensor.} With the range filter (30\,cm stop, 0.3\,s debounce) the car was driven toward a hand. The reading crossed 0.30\,m at about 9\,s (0.27\,m), the car kept moving for about a second because of the debounce, and it stopped at 0.16--0.19\,m and stayed stopped. The debounce therefore costs about one second of travel; the stopping distance was not measured independently.
+
+\subsection{Learning-based perception}
+\label{sec:yoloresults}
+\paragraph{Synthetic test.} On the 200 synthetic test images (Fig.~\ref{fig:yolosynth}) YOLOv8n-seg found the lane in all 164 images with a lane (CI 97.7--100\%), with offset MAE 0.008 and P95 0.016, and produced no false lane on the 36 images without one. The classical detector, run with fixed thresholds on images with random lighting down to 35\% brightness, found the lane in 65\% (CI 58--72\%), MAE 0.065, P95 0.455, and reported a false lane in 17 of 36 empty images. These images come from the same generator as the training data, so the learned model's numbers are an in-distribution upper bound, and the classical detector was run outside the conditions it is tuned for; the comparison shows robustness to appearance, not a fair accuracy contest. The learned model needs about 34\,ms per frame on a laptop CPU (P95 45\,ms) against 0.15\,ms.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/yolo_synth.png}
+\caption{YOLOv8n-seg against the classical HSV detector on the 200-image synthetic test set (lane found, offset error, false lanes, latency on a 2-core CPU, log scale).}
+\label{fig:yolosynth}
+\end{figure}
+
+\paragraph{The simulation-to-real gap.} The model trained on synthetic data only was applied to 13 real frames (Fig.~\ref{fig:yolo13}). It found a lane in 11 of 13, but masks often spread over the carpet, the cup or the door, and it missed the dark strip in two frames. It was therefore not used on the car. This is a direct measurement of the simulation-to-reality gap that domain randomisation~\cite{tobin2017} tries to close: the randomisation covered the colour and light range but not the real carpet texture, the lens, or the clutter.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.58\linewidth]{figs/real_frames_yolo.jpg}
+\caption{Synthetic-only model on 13 real frames (red = predicted mask, yellow = estimated centre). Masks spread over the carpet, cup and door; two frames are missed.}
+\label{fig:yolo13}
+\end{figure}
+
+\paragraph{After fine-tuning on real frames.} Table~\ref{tab:yoloval} compares the fine-tuned models with the classical detector that labelled the data. The models find the lane in all validation frames with a small offset difference (mean 0.006--0.011, median 0.004 on the black-tape set), and the second model fixed three missed off-centre frames. They also report a lane on 2 of 4 empty black-tape frames, which is not acceptable for a stand-alone detector. Because the labels, and the validation frames (from the same bursts), come from the classical detector, \emph{these numbers measure agreement with the teacher, not accuracy}. A fine-tuned model also lost its synthetic skills (on the synthetic test set the first fine-tuned model's recall fell to 0.07, against 0.66 for the classical detector), which is consistent with forgetting, and it needed about 55\,ms per frame.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}llccc@{}}
+\toprule
+Model & Validation set & Lane found & Mean / P95 offset diff. & False lane on empty\\
+\midrule
+fine-tuned 1 & off-centre & 24/27 & 0.008 / 0.030 & --\\
+fine-tuned 2 & black tape & 48/48 & 0.011 / 0.054 & 2/4\\
+fine-tuned 2 & off-centre & 27/27 & 0.006 / -- & 0/6\\
+\bottomrule
+\end{tabular}
+\caption{Fine-tuned YOLOv8n-seg models against the classical detector on held-out frames from the same capture bursts. P95 was recorded for some rows only; ``--'' = not recorded.}
+\label{tab:yoloval}
+\end{table}
+
+\paragraph{On the car.} Table~\ref{tab:yolocar} compares two runs of the classical detector with two runs of the HSV-first fusion at PWM 90 with the cup as obstacle. All four runs completed the track and stopped at the cup, with no measurable difference in driving time or share of frames with a lane. The learned model was used rarely, because the classical detector nearly always found the lane first; so these runs show that adding the learned backup did no harm, not that it helped. Earlier YOLO-only runs at PWM 90, and fusion runs at PWM 80 and 70, lost the lane and the car turned away. We did not isolate the cause; the common factor was lower PWM, at which the wheel floor limits the turning power. With two runs per configuration and settings that changed between earlier runs these are observations, not a controlled comparison.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}llcccc@{}}
+\toprule
+Configuration & Run & Drive (s) & Lane found & Lost/arcs & Result\\
+\midrule
+classical (HSV) & 1 & 12.2 & 92\% & 1 & cup\\
+classical (HSV) & 2 & 12.6 & 92\% & 1 & cup\\
+HSV + YOLO fusion & 1 & 12.0 & 87\% & 2 & cup (one false range stop)\\
+HSV + YOLO fusion & 2 & 12.2 & 93\% & 1 & cup\\
+\bottomrule
+\end{tabular}
+\caption{Real-car comparison at PWM 90 with the red cup. Measured from the recorded overlays as in Table~\ref{tab:runs}.}
+\label{tab:yolocar}
+\end{table}
+
+\subsection{Monitoring and digital twin}
+\label{sec:twinresults}
+Figure~\ref{fig:dash} shows the dashboard. The scripted session of Section~\ref{sec:setup} produced 2\,532 telemetry samples over 175\,s (median 14.6\,Hz); the simulated vehicle travelled 34.6\,m (model distance). Figure~\ref{fig:twinsession} shows the whole session and Table~\ref{tab:incidents} checks each injected incident against the log.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.72\linewidth]{figs/Digital_Twin_Dashboard_Preview.png}
+\caption{The monitoring dashboard on the demo session (simulated robot): annotated camera, twin map with the what-if prediction, health chips, controls and charts.}
+\label{fig:dash}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/twin_session.png}
+\caption{The 175\,s scripted session from the telemetry log. Yellow bands = injected incidents. Top: control state; then lane offset, ultrasonic range (only valid readings shown) and modelled speed.}
+\label{fig:twinsession}
+\end{figure}
+
+\begin{table}[t]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}clX@{}}
+\toprule
+Injected (s) & Incident & Observed in the log\\
+\midrule
+26--38 & red obstacle on lane & vision stop 26.6--38.1\,s, then following resumes\\
+55--61 & operator pause & state \emph{paused} 55.1--61.1\,s\\
+75--80 & camera stalls (twice) & camera chip amber from 75.7\,s, stop ``no fresh camera frame'' at 75.8\,s and 78.2\,s; lane chip red from 76.8\,s\\
+95--106 & blue obstacle, unreliable ultrasonic & range stop from 100.6\,s, echo chip amber from 101.0\,s, alternating with lane-lost stops; following resumes 106.1\,s\\
+112--116 & lane markings vanish & ``lane lost'' stop 112.1--116.2\,s\\
+128--139 & second obstacle & vision stop 128.9--139.1\,s\\
+150--155 & E-STOP & state \emph{e-stop} 150.1--155.1\,s\\
+160 & twin-tuned (slower) settings applied & modelled speed falls from 0.275 to 0.216\,m/s\\
+\bottomrule
+\end{tabularx}
+\caption{Each injected incident and what the monitoring layer logged. The robot is simulated; this checks the reporting logic, not the behaviour of the real vehicle.}
+\label{tab:incidents}
+\end{table}
+
+All eight events were reported, with a delay of at most about one second between the injection and the first matching state for the camera, pause, lane, obstacle and E-STOP incidents, and about five seconds for the blue-obstacle incident, whose first range stop occurs only when the simulated vehicle reaches the box. Over the session the vehicle was following 74.4\% of the time; the rest was spent in vision stops (12.5\%), lane-lost stops (3.7\%), pause (3.4\%), E-STOP (2.9\%), range stops (1.6\%) and stale-camera stops (1.5\%). The event log and the \emph{reason} strings made each stop diagnosable without video.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.45\linewidth]{figs/Dashboard_obstacle_stop.png}\hfill
+\includegraphics[width=0.45\linewidth]{figs/Dashboard_camera_stall.png}
+\caption{Dashboard during two injected incidents: an obstacle stop (left) and a camera stall (right).}
+\label{fig:dash2}
+\end{figure}
+
+\paragraph{What was not tested.} The dashboard was not run against the real vehicle for these results, the what-if predictions were not compared with measured real runs, and pose in the twin is dead-reckoned and drifts. The what-if run showed steering chatter in simulation even at tiny cross-track error, a reminder that predictions should be used to rank settings, not to read absolute values.
+
+%=====================================================================
+\section{Discussion: A Robotic-Intelligence Assessment}
+\label{sec:disc}
+
+\subsection{What is intelligent in this robot, and what is engineered}
+The vehicle's competence is the product of three kinds of design. \emph{Engineered priors}: thresholds, geometry and the corridor rule encode the designer's knowledge of the task. \emph{Estimation under uncertainty}: smoothing, debounce, bounded memory (the gap prior, the recovery arc) and explicit ``lost'' outputs let the robot act sensibly when evidence is weak. \emph{Learning}: used only in the optional detector. In the classification of the field the robot is reactive with a safety hierarchy and, in the real-car runs, \emph{supervised autonomous}: it performs the task without help, but a person places it, watches it and can stop it. It does not know where it is, has no goal beyond the end of the tape, and does not plan; the section on future work shows how each missing piece could be added.
+
+\subsection{Perception: classical versus learned}
+\begin{table}[t]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}lXX@{}}
+\toprule
+ & Classical (HSV + estimator) & YOLOv8n-seg\\
+\midrule
+Compute per frame & 0.15--0.7\,ms & 34--55\,ms (CPU)\\
+Data needed & none (thresholds tuned by hand) & hundreds of labelled frames\\
+Where it failed & very dim light; fixed thresholds; needs a colour preset & simulation-to-real gap; false lanes on empty frames; forgets synthetic skills\\
+Failure visibility & explicit (``lane lost'') & silent unless a confidence is checked\\
+Debuggability & high & low\\
+Evidence on the car & all runs & no measurable benefit; rarely used\\
+\bottomrule
+\end{tabularx}
+\caption{Classical and learned perception as measured in this project.}
+\label{tab:cvsyolo}
+\end{table}
+Table~\ref{tab:cvsyolo} summarises the trade. On a clean, well-lit track with a known tape colour the classical detector is faster, simpler and easier to trust, and the learned model offered no measurable benefit on the car. Its attraction is robustness to appearance, which the simulation supports (100\% against 65\% lane found on randomised lighting) but the real car did not test, because the track was never dark enough for the classical detector to fail. Given that its labels came from the classical detector it also cannot, as built, exceed its teacher; improving on it requires hand-corrected labels from conditions where the teacher fails (dim light, shadows) or an independent ground truth. A sound design for a robot that must be trusted is the one built here: use the classical estimate when it is available, use the learned one as a backup, and log which one drove.
+
+\subsection{Decision: the price of safety}
+Safety-first fusion works as designed in simulation (blue obstacle 0/20 to 20/20) and on the car, but its cost is visible: 2 of 20 simulated off-lane trials were stopped unnecessarily, a brown door scored 0.20 and stopped the first real run for about 25\,s before the confidence threshold was added, and two to six false range readings per run interrupted driving. Each of these is a deliberate trade of availability for safety. The remedy is better sensing (sensor mounting, a second range sensor, or a trained classifier of ``obstacle versus not''), not a weaker policy.
+
+\subsection{Control: what the delay study changes}
+The study removed an attractive but untested explanation. We had assumed that the roughly 190\,ms of average information age made the vehicle weave. In the model with the project's own controller, the camera delay at the gains used on the car does not matter; it would matter if the gains were raised several times. The weaving is therefore more likely to come from the actuators and the geometry: a dead band and stiction that make steering behave like on--off switching around zero, wheel slip in skid steering, a camera so low that a small lateral error produces a large offset, and detector noise. Wheel encoders, which the car lacks, would allow the controller to close an inner speed loop and would test this directly. This is an example of a general lesson in robotics: simulation does not only confirm hypotheses, it can eliminate them.
+
+\subsection{Cyber-physical monitoring}
+The monitoring layer paid for itself during development: every stop in the logs carries a reason, and the health chips made it obvious whether a failure was in the camera, the range sensor, the lane detector or the link. Its limits are equally clear. The twin's pose is open-loop; the what-if prediction uses simulated cameras; and the dashboard was validated against a simulated robot. The proper next step is to calibrate $v_{max}$ and $b$ on the track and compare predicted and measured trajectories, which would turn the twin from a monitor into a predictor.
+
+\subsection{Threats to validity}
+\begin{itemize}
+\item \textbf{Simulation realism.} The simulator is clean and its camera simple; its errors are optimistic, and the real-car result that the Hough estimator was biased shows that simulation can rank estimators wrongly.
+\item \textbf{Small samples.} Closed-loop results use 20 trials per cell (a 100\% rate is only bounded below by 84\%); the real car has a handful of runs on one track and one obstacle, with settings that changed between runs. Differences between runs should not be read as the effect of single changes.
+\item \textbf{No external ground truth on the car.} Real-car metrics are counts of behaviours read from overlays with OCR; learned-model numbers measure agreement with the labeller; the delay study is a simulation.
+\item \textbf{Unvalidated modules.} The ROS2 nodes were only tested against a stub, and the dashboard against a simulated robot.
+\end{itemize}
+
+\subsection{Lessons learned}
+(1) Validate the estimator on the real sensor, not only in simulation. (2) Make every module able to say ``I do not know'', and make the decision layer treat silence as danger. (3) Put the last safety layer where the failures cannot reach it. (4) Instrument the robot before tuning it: the reason strings and recordings are what made debugging possible. (5) Check hypotheses with the model before changing hardware: the delay study redirected effort from the camera to the actuators. (6) Report negative results; the learned detector and the first slow-in-bends version are as informative as the successes.
+
+%=====================================================================
+\section{Conclusion and Future Work}
+\label{sec:future}
+\subsection{Conclusion}
+The project delivered a complete low-cost perceive--decide--act system with a monitoring and twin layer. In simulation, lane-offset error was 0.023--0.028 (normalised), lane following succeeded 20/20, and fusing the camera with the range sensor raised the stop rate for an unseen obstacle from 0/20 to 20/20. On the real car, after an estimator change and a bounded recovery behaviour, the vehicle completed the taped track and stopped for an obstacle in every recorded run. A new delay study showed that, at the gains used, delay is not the limiting factor for stability and located the gain-delay boundary at which oscillation would start. A learned lane detector built from synthetic and pseudo-labelled data agrees closely with the classical one on held-out real frames but did not improve behaviour on the car and costs two orders of magnitude more computation. A digital twin mirrored and explained the vehicle's behaviour on a scripted incident session. The main limits are the absence of external ground truth on the car, the small number of real runs, the weaving that remains unexplained, and the lack of localisation and planning.
+
+\subsection{Future work: from path following to an autonomous vehicle}
+Table~\ref{tab:roadmap} orders the next steps by the capability each adds; each depends on the one above it.
+
+\begin{table}[t]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}clX@{}}
+\toprule
+Step & Capability & What to build and how to test it\\
+\midrule
+1 & Better actuation & Wheel encoders and an inner speed loop; calibrate $v_{max}$ and $b$; test the weaving hypotheses of Sec.~\ref{sec:disc} with the delay model\\
+2 & Fix sensing & Re-mount the ultrasonic sensor and re-measure false stops; capture raw frames with ground truth (for example a marked floor grid) so that real accuracy can be measured\\
+3 & Odometry and state estimation & Fuse encoders with a heading sensor in a Kalman filter; compare the twin's predicted pose with the measured pose to close the twin loop\\
+4 & Localisation & Floor markers or AprilTags as landmarks; a map frame; measure position error against a taped grid\\
+5 & Local obstacle avoidance & Replace stop-only behaviour by a local planner that steers around an obstacle (for example a dynamic-window approach~\cite{siegwart2011}); evaluate success rate and clearance in simulation first\\
+6 & Global navigation & A map of the floor, a route planner and a goal; the lane becomes one of several landmarks rather than the only guide\\
+7 & Learning with independent ground truth & Train the detector on hand-corrected or externally labelled frames from conditions where the classical detector fails; evaluate against ground truth, not against the teacher\\
+8 & CPS at scale & Publish telemetry over MQTT, add battery monitoring, authentication, and several vehicles on one dashboard\\
+\bottomrule
+\end{tabularx}
+\caption{Roadmap from a path follower to an autonomous vehicle.}
+\label{tab:roadmap}
+\end{table}
+
+%=====================================================================
+{\footnotesize
+\bibliographystyle{unsrt}
+\bibliography{refs}
+}
+
+\appendix
+\section{Reproducing the Results}
+\label{app:repro}
+The submitted code has four parts: the CV library and simulator with its evaluation scripts, the vehicle project (follower, link, firmware, twin and dashboard), the YOLO experiment, and this report's delay study (\texttt{exp/delay\_sweep.py}). Representative commands:
+{\scriptsize
+\begin{verbatim}
+# CV library and simulation results (seed 0)
+python -m unittest discover -s tests
+python scripts/run_evaluation.py
+python scripts/make_figures.py --results results
+python evaluation/lane_method_ablation.py
+# vehicle: dry run, then drive; dashboard
+python scripts/lane_follow.py --rotate 180 --lane-color green --pwm 90 --min-pwm 60 \
+   --turn-gain 0.4 --kp 0.4 --kd 0.05 --smooth 0.5 --recover-s 1.0 --slow-gain 0.6 \
+   --range-debounce 0.3 --dashboard 8000 --record run.mp4
+python scripts/dashboard_demo.py                 # twin demo, simulated robot
+python scripts/replay_dashboard.py sample_data/demo_session.jsonl
+# YOLO experiment
+python scripts/make_synth_dataset.py --out data/synth
+python scripts/train.py --epochs 12 --name lane_synth
+python scripts/evaluate.py --weights weights/lane_synth.pt
+python scripts/lane_follow_yolo.py --weights weights/lane_real2.pt --dry-run
+# delay and gain study
+python exp/delay_sweep.py
+\end{verbatim}}
+
+\section{Individual Contributions of the Team}
+\label{app:team}
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}llX@{}}
+\toprule
+Member & Roll number & Contribution\\
+\midrule
+SRIDHARAN & OMIO25S00038 & \textit{to be completed by the team}\\
+PRAVEEN & OMIO25S00010 & \textit{to be completed by the team}\\
+CHARANPREET SINGH & OMIO25S00012 & \textit{to be completed by the team}\\
+\bottomrule
+\end{tabularx}
+\end{table}
+\end{document}

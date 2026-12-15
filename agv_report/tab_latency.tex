@@ -1,0 +1,18 @@
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{llccc}
+\toprule
+Width & Stage & Mean (ms) & P95 (ms) & FPS \\
+\midrule
+320\,px & Lane detection & 0.29 & 0.34 & 3395 \\
+320\,px & Colour obstacle detection & 0.34 & 0.37 & 2937 \\
+320\,px & Full pipeline & 0.68 & 0.75 & 1466 \\
+640\,px & Lane detection & 0.93 & 1.04 & 1079 \\
+640\,px & Colour obstacle detection & 1.23 & 1.32 & 814 \\
+640\,px & Full pipeline & 2.21 & 2.33 & 452 \\
+\bottomrule
+\end{tabular}
+\caption{Per-frame latency, 200 iterations, 2-core x86 cloud CPU (Python 3.13.18, OpenCV 5.0.0). Not representative of a Raspberry Pi.}
+\label{tab:latency}
+\end{table}

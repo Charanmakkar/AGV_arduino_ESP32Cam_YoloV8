@@ -1,0 +1,20 @@
+\begin{table*}[t]
+\centering
+\footnotesize
+\begin{tabular}{cp{5.6cm}rlrcccccc}
+\toprule
+Run & Settings (pwm 80 unless noted) & Drive (s) & Ends at & Found & Lost/arcs & Range & Stale & Flips & mean $|e|$ \\
+\midrule
+hand & as run 7, hand ahead & 10.0 & hand (range) & 100\% & 0 / 0 & 0 & 0 & 0 & 0.30 \\
+1 & default PID (kp 1.2, kd 0.15), no recovery & 31.6 & false door stop & 37\% & 1 / 0 & 1 & 0 & 4 & 0.31 \\
+2 & turn 1.0, kp 0.8, no recovery & 18.4 & lane lost, parked & 23\% & 1 / 0 & 0 & 0 & 1 & 0.20 \\
+3 & turn 0.5, kp 0.5, smooth, recovery & 14.0 & cup & 81\% & 2 / 2 & 3 & 0 & 4 & 0.51 \\
+4 & turn 0.4, kp 0.4, smooth, recovery & 14.4 & cup & 76\% & 4 / 4 & 2 & 1 & 6 & 0.55 \\
+5 & + slow-in-bends v1 (pwm 90) & 14.2 & cup & 84\% & 2 / 2 & 2 & 0 & 4 & 0.28 \\
+6 & slow-in-bends v2 (keeps wheel difference) & 21.4 & cup & 87\% & 2 / 3 & 6 & 1 & 6 & 0.49 \\
+7 & + range debounce, 1.5 s timeout & 19.0 & cup & 90\% & 1 / 1 & 2 & 0 & 1 & 0.44 \\
+\bottomrule
+\end{tabular}
+\caption{Recorded real-car runs, measured from the overlays (5\,Hz, OCR; approximate). ``Drive'' = time before the first obstacle stop of at least 2\,s. ``Found'' = share of the driving phase with a lane estimate. ``Lost/arcs'' = lane-loss episodes / recovery arcs. ``Range'' = stops caused by a range reading. ``Flips'' (sign flips) = changes of sign of the offset when $|e|\ge0.15$ (a weaving measure). Run 1 settings: the command used was not recorded; the table lists the defaults of that code version.}
+\label{tab:runs}
+\end{table*}
