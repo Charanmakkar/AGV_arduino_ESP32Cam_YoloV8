@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>agv_robot_ros</name>
+  <version>0.1.0</version>
+  <description>Hardware nodes (L298N motor driver, HC-SR04 ultrasonic) and bring-up for the three-wheel AGV prototype</description>
+  <maintainer email="your-email@example.com">Sri</maintainer>
+  <license>MIT</license>
+
+  <depend>rclpy</depend>
+  <depend>geometry_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <exec_depend>agv_vision</exec_depend>
+  <exec_depend>v4l2_camera</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

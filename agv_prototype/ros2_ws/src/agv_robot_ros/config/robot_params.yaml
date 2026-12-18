@@ -1,0 +1,51 @@
+# Parameters for the real robot. Camera is expected at 640x480 (the lane/obstacle pixel thresholds assume it).
+
+motor_driver_node:
+  ros__parameters:
+    cmd_vel_topic: /cmd_vel
+    max_linear: 0.25
+    max_angular: 1.5
+
+ultrasonic_node:
+  ros__parameters:
+    rate_hz: 10.0
+    topic_prefix: /agv/range
+
+lane_detection_node:
+  ros__parameters:
+    image_topic: /agv/camera/image_raw
+    hsv_lower: [20, 100, 100]    # tune with tools/hsv_tuner.py
+    hsv_upper: [35, 255, 255]
+    kp: 1.2
+    ki: 0.0
+    kd: 0.15
+    max_angular: 1.0
+    publish_debug_image: true
+
+obstacle_detection_node:
+  ros__parameters:
+    image_topic: /agv/camera/image_raw
+    detector_mode: color         # color | yolo | both
+    yolo_weights: yolov8n.pt     # or yolov8n_ncnn_model / yolov8n.onnx
+    yolo_conf: 0.4
+    yolo_imgsz: 320
+    yolo_device: cpu
+    yolo_classes: [0, 24, 39, 41, 56, 57, 58, 59, 60, 62, 63, 28]
+    color_min_area: 1000
+    corridor_frac: 0.5
+    min_bottom_frac: 0.6
+    publish_debug_image: false   # saves CPU on the Pi
+
+fusion_node:
+  ros__parameters:
+    cmd_vel_topic: /cmd_vel
+    scan_topic: ""                          # no LiDAR on this robot
+    range_topics: ["/agv/range/front"]      # add /agv/range/left, /agv/range/right if you want them to stop too
+    control_rate_hz: 10.0
+    linear_speed: 0.15
+    stop_distance_m: 0.30
+    require_range_sensor: true              # stop if the front ultrasonic goes silent
+    lane_timeout_s: 0.5
+    vision_timeout_s: 0.5
+    range_timeout_s: 0.5
+    avoid_behavior: stop

@@ -1,0 +1,51 @@
+# Tunable parameters for the AGV CV pipeline.
+# Colours are OpenCV HSV: H 0-179, S 0-255, V 0-255.
+
+lane_detection_node:
+  ros__parameters:
+    image_topic: /agv/camera/image_raw
+    publish_debug_image: true
+    roi_top_frac: 0.5            # ignore the upper half of the frame (sky / far wall)
+    hsv_lower: [20, 100, 100]    # yellow lane markings
+    hsv_upper: [35, 255, 255]
+    canny_low: 50
+    canny_high: 150
+    hough_threshold: 20
+    hough_min_line_length: 20
+    hough_max_line_gap: 30
+    min_angle_deg: 20.0
+    min_mask_pixels: 150
+    kp: 1.2                      # PID gains on the normalised offset
+    ki: 0.0
+    kd: 0.15
+    max_angular: 1.0             # rad/s clamp
+
+obstacle_detection_node:
+  ros__parameters:
+    image_topic: /agv/camera/image_raw
+    detector_mode: color         # color | yolo | both  (start with color in plain Gazebo worlds)
+    yolo_weights: yolov8n.pt     # or path to your fine-tuned best.pt
+    yolo_conf: 0.4
+    yolo_imgsz: 320
+    yolo_device: auto            # auto -> cuda / mps / cpu
+    yolo_classes: [-1]           # [-1] = all classes
+    color_min_area: 400
+    corridor_frac: 0.5           # central 50% of the frame counts as "my path"
+    min_bottom_frac: 0.6         # box must reach below 60% of frame height (i.e. close)
+    min_area_frac: 0.0
+    publish_debug_image: true
+
+fusion_node:
+  ros__parameters:
+    cmd_vel_topic: /cmd_vel
+    scan_topic: /scan
+    front_sector_deg: 30.0
+    control_rate_hz: 20.0
+    linear_speed: 0.2
+    stop_distance_m: 0.5
+    lane_timeout_s: 0.5
+    vision_timeout_s: 0.5
+    range_timeout_s: 0.5
+    require_range_sensor: false  # set true once a /scan source is bridged
+    avoid_behavior: stop         # stop | rotate
+    avoid_turn_speed: 0.6

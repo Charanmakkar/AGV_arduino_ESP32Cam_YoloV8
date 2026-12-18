@@ -1,0 +1,67 @@
+# Robot configuration. Pin numbers are BCM GPIO numbers (NOT physical header pin numbers).
+# Anything omitted falls back to the defaults in robot/config.py.
+
+drive:                       # L298N dual H-bridge, differential drive (2 driven wheels + 1 caster)
+  left:  {in1: 17, in2: 27, enable: 12}    # IN1, IN2, ENA   (ENA on a hardware-PWM pin)
+  right: {in1: 22, in2: 23, enable: 13}    # IN3, IN4, ENB
+  invert_left: false         # flip if a wheel turns the wrong way when told to go forward
+  invert_right: false
+  wheel_base_m: 0.15         # distance between the two driven wheels (measure it!)
+  max_speed_mps: 0.30        # robot speed at 100% duty on the floor (measure it! see README)
+  min_duty: 0.35             # below this duty the motors only hum/stall (find it by testing)
+  max_duty: 1.0              # cap if your battery is stronger than the motors like
+  pwm_hz: 1000
+  cmd_timeout_s: 0.5         # watchdog: motors stop if no new command arrives within this time
+
+ultrasonic:                  # HC-SR04 sensors. Echo pin MUST go through a 5V->3.3V divider.
+  max_distance_m: 2.0
+  sensors:
+    front: {trigger: 5,  echo: 6}
+    left:  {trigger: 16, echo: 20}         # optional: delete a line to drop that sensor
+    right: {trigger: 21, echo: 26}
+
+camera:
+  source: usb                # usb | picamera2 | <path to video file>
+  index: 0                   # /dev/video<index> for usb
+  width: 640
+  height: 480
+  fps: 30
+  process_width: 320         # frames are downscaled to this width before perception (speed)
+  rotate_180: false          # set true if the camera is mounted upside down
+
+control:
+  hz: 10                     # control-loop rate; lower it if YOLO cannot keep up
+  linear_speed_mps: 0.15     # cruising speed. Start low!
+  stop_distance_m: 0.30      # ultrasonic: stop if something is closer than this in front
+  turn_clear_m: 0.45         # roam mode: front must be clear beyond this to resume driving
+  roam_turn_rad_s: 0.9       # rotation speed while avoiding in roam mode
+  require_range_sensor: true # refuse to drive if the front ultrasonic stops reporting
+  sensor_timeout_s: 0.5      # treat camera/sonar data older than this as stale -> stop
+  yolo_every_n: 2            # run YOLO on every n-th frame (reuse the last result in between)
+
+lane:                        # values are for a 640-px-wide image; scaled automatically
+  hsv_lower: [20, 100, 100]  # yellow tape; tune with tools/hsv_tuner.py
+  hsv_upper: [35, 255, 255]
+  roi_top_frac: 0.5
+  kp: 1.2
+  ki: 0.0
+  kd: 0.15
+  max_angular: 1.0
+
+obstacle:
+  corridor_frac: 0.5         # central fraction of the image that counts as "my path"
+  min_bottom_frac: 0.6       # box must reach below this fraction of image height (i.e. be close)
+  color_min_area: 400        # (640x480 pixels) red-blob detector
+  yolo_weights: yolov8n.pt   # or yolov8n_ncnn_model / yolov8n.onnx / your fine-tuned best.pt
+  yolo_conf: 0.4
+  yolo_imgsz: 320
+  # COCO class ids treated as obstacles (indoor set): person, backpack, bottle, chair, couch,
+  # potted plant, bed, dining table, tv, laptop, suitcase, cup, bench
+  yolo_classes: [0, 24, 39, 41, 56, 57, 58, 59, 60, 62, 63, 28]
+
+telemetry:
+  mqtt_enabled: false
+  host: localhost
+  port: 1883
+  topic: agv/status
+  period_s: 1.0

@@ -1,0 +1,8 @@
+# For a laptop / desktop (testing with --mock-hw, webcam, video files, the simulator, the unit tests):
+opencv-python>=4.8
+numpy>=1.24
+pyyaml>=6.0
+# Optional telemetry (CPS layer):   paho-mqtt>=1.6
+# Optional YOLO (large download):   see requirements-yolo.txt
+#
+# On the Raspberry Pi use the apt packages instead of pip for OpenCV/NumPy/GPIO (see README, section 3).
